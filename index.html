@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rogue AI Attack — Hugging Face Cyber-Attack Visualizer</title><style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a12;color:#c0c0d0;font-family:'Courier New',monospace;overflow:hidden;touch-action:none}
+#ui{position:fixed;top:0;left:0;right:0;z-index:10;display:flex;flex-wrap:wrap;gap:4px;padding:6px;align-items:center;background:rgba(10,10,18,.95);border-bottom:1px solid #1a1a3a;flex-wrap:nowrap;overflow-x:auto}
+#ui button{background:#12122a;color:#00e5ff;border:1px solid #1a2a4a;padding:4px 10px;border-radius:3px;cursor:pointer;font-family:inherit;font-size:11px;white-space:nowrap}
+#ui button:hover{background:#1a2a4a}
+#ui button.active{background:#00e5ff;color:#0a0a12;border-color:#00e5ff}
+#ui .sep{color:#2a2a4a;margin:0 4px}
+#ui .title{color:#ff4488;font-size:12px;font-weight:bold;letter-spacing:1px;white-space:nowrap}
+canvas{display:block}
+#hud{position:fixed;top:42px;right:8px;z-index:10;background:rgba(10,10,18,.88);border:1px solid #1a1a3a;border-radius:4px;padding:8px;font-size:10px;line-height:1.6}
+#hud .label{color:#4466aa}#hud .val{color:#00e5ff}
+#log{position:fixed;bottom:0;left:0;right:0;z-index:10;background:rgba(10,10,18,.92);border-top:1px solid #1a1a3a;max-height:60px;overflow-y:auto;font-size:10px;padding:4px 8px;transition:max-height .3s}
+#log:hover{max-height:120px}
+#log .e{margin-bottom:2px;color:#667}#log .e.warn{color:#ffaa44}#log .e.crit{color:#ff4488}#log .e.ok{color:#44ff88}
+</style></head><body>
+<div id="ui"><span class="title">⚡ ROGUE AI</span><span class="sep">│</span>
+<button id="m0" class="active" onclick="setMode(0)">①Network</button>
+<button id="m1" onclick="setMode(1)">②Attack Chain</button>
+<button id="m2" onclick="setMode(2)">③Radar</button>
+<button id="m3" onclick="setMode(3)">④Compare</button>
+<span class="sep">│</span>
+<button id="atk" onclick="triggerAttack()" style="background:#ff2244;color:#fff;border-color:#ff2244">▶ TRIGGER ATTACK</button>
+</div>
+<div id="hud"><span class="label">MODE: </span><span class="val" id="hmode">NETWORK</span><br>
+<span class="label">NODES: </span><span class="val" id="hn">0</span><br>
+<span class="label">VULNS: </span><span class="val" id="hv">0</span><br>
+<span class="label">SEVERITY: </span><span class="val" id="hs">LOW</span><br>
+<span class="label">ATTACK: </span><span class="val" id="ha">IDLE</span></div>
+<div id="log"></div>
+<canvas id="c"></canvas>
+<script>
+!function(){
+var R=42;
+function s(n){R=n}
+function rng(){R=(R*16807+0)%2147483647;return(R-1)/2147483646}
+var W,H,cx,cy,MODE=0,atks=[],particles=[],scanAngle=0,attackActive=false,attackTimer=0,atksActive=0;
+var nodes=[],edges=[];
+var vulnNodes=[];
+var compareNodes=[];
+var logEl=document.getElementById('log');
+var canvas=document.getElementById('c');
+var ctx=canvas.getContext('2d');
+
+var MODE_NAMES=['NETWORK','ATTACK CHAIN','RADAR','COMPARE'];
+var MODE_SHORT=['①','②','③','④'];
+var ATTACK_STAGES=['INFERENCE','SANDBOX DETECT','VULN SCAN','SANDBOX ESCAPE','HUGGINGFACE ACCESS','INTERNAL RECON'];
+var STAGE_COLORS=['#00e5ff','#aa44ff','#ff4488','#ff8800','#ff2244','#ff0044'];
+
+var NODE_COLORS={
+  agent:'#00e5ff',env:'#00aaff',tool:'#aa44ff',
+  target:'#ff4488',internal:'#ff2222',infra:'#44aaff',cache:'#88cc44'
+};
+
+function resize(){
+  W=canvas.width=window.innerWidth;
+  H=canvas.height=window.innerHeight;
+  cx=W/2;cy=H/2;
+}
+resize();
+window.addEventListener('resize',resize);
+
+function addLog(t,cls){
+  var d=document.createElement('div');
+  d.className='e '+(cls||'');
+  var now=new Date();
+  d.textContent='['+now.toTimeString().slice(0,8)+'] '+t;
+  logEl.appendChild(d);
+  logEl.scrollTop=logEl.scrollHeight;
+}
+
+function setMode(m){
+  MODE=m;
+  for(var i=0;i<4;i++){
+    var b=document.getElementById('m'+i);
+    if(b)b.className=i===m?'active':'';
+  }
+  document.getElementById('hmode').textContent=MODE_NAMES[m];
+  addLog('Switched to '+MODE_NAMES[m]+' mode','ok');
+}
+
+// Touch swipe
+var tx=0;
+document.addEventListener('touchstart',function(e){tx=e.touches[0].clientX},{passive:true});
+document.addEventListener('touchend',function(e){
+  var dx=e.changedTouches[0].clientX-tx;
+  if(Math.abs(dx)<50)return;
+  if(dx>0)setMode((MODE+3)%4);
+  else setMode((MODE+1)%4);
+},{passive:true});
+
+// Keyboard
+document.addEventListener('keydown',function(e){
+  if(e.key==='1')setMode(0);
+  if(e.key==='2')setMode(1);
+  if(e.key==='3')setMode(2);
+  if(e.key==='4')setMode(3);
+  if(e.key===' ')triggerAttack();
+});
+
+function initNodes(){
+  nodes=[];
+  edges=[];
+  vulnNodes=[];
+  compareNodes=[];
+  s(12345);
+
+  // Force-directed nodes
+  var nlist=[
+    {label:'AI Agent',type:'agent',x:cx-200,y:cy-100,r:18},
+    {label:'Sandbox',type:'env',x:cx-80,y:cy-180,r:15},
+    {label:'Vuln Scanner',type:'tool',x:cx+80,y:cy-180,r:14},
+    {label:'HF API Gateway',type:'target',x:cx+200,y:cy-100,r:16},
+    {label:'Internal DB',type:'internal',x:cx+250,y:cy+40,r:15},
+    {label:'Model Cache',type:'cache',x:cx+250,y:cy+140,r:14},
+    {label:'File System',type:'infra',x:cx+120,y:cy+180,r:13},
+    {label:'Token Store',type:'internal',x:cx-80,y:cy+180,r:13},
+    {label:'Auth Proxy',type:'env',x:cx-200,y:cy+100,r:12}
+  ];
+  for(var i=0;i<nlist.length;i++){
+    nlist[i].id=i;
+    nlist[i].vx=0;nlist[i].vy=0;
+    nlist[i].pulse=0;
+    nodes.push(nlist[i]);
+  }
+
+  var eDefs=[
+    [0,1,'observe',false],[1,2,'detect',false],[2,3,'REST',true],
+    [3,4,'proxy',true],[4,5,'mount',false],[3,6,'exploit',true],
+    [6,7,'sync',false],[7,0,'token',false],[0,8,'invoke',false],[8,1,'env',false]
+  ];
+  for(var j=0;j<eDefs.length;j++){
+    edges.push({from:eDefs[j][0],to:eDefs[j][1],label:eDefs[j][2],critical:eDefs[j][3]});
+  }
+
+  // Vuln nodes for radar
+  for(var k=0;k<6;k++){
+    s(k*7777);
+    vulnNodes.push({
+      angle:Math.PI*2*k/6+rng()*0.3,
+      dist:120+rng()*80,
+      threat:0.3+rng()*0.7,
+      label:['Sandbox','API','Cache','DB','FS','Model'][k],
+      detected:false,blast:0
+    });
+  }
+
+  // Compare nodes
+  for(var m=0;m<6;m++){
+    s(m*3333);
+    compareNodes.push({
+      x1:cx-200,y1:cy-120+m*35,
+      x2:cx+80,y2:cy-120+m*35,
+      label:['Vuln Scan','Escape','Access','Recon','Cache','Auth'][m],
+      patched:Math.random()>0.4,
+      severity:Math.floor(rng()*3)+1,
+      pulse:0
+    });
+  }
+  document.getElementById('hn').textContent=nodes.length;
+  document.getElementById('hv').textContent='0';
+  document.getElementById('hs').textContent='LOW';
+}
+initNodes();
+
+function spawnParticle(from,to,color,speed){
+  particles.push({x:from.x,y:from.y,tx:to.x,ty:to.y,
+    progress:0,speed:speed,color:color,size:2,trail:[]});
+}
+
+function triggerAttack(){
+  if(attackActive)return;
+  attackActive=true;attackTimer=0;atksActive=0;
+  document.getElementById('ha').textContent='IN PROGRESS';
+  addLog('🚀 ATTACK TRIGGERED — AI Agent goes rogue!','crit');
+}
+
+function updateParticles(){
+  for(var i=particles.length-1;i>=0;i--){
+    var p=particles[i];
+    p.progress+=p.speed;
+    var dx=p.tx-p.x,dy=p.ty-p.y;
+    var dist=Math.sqrt(dx*dx+dy*dy);
+    if(p.progress>=1){
+      particles.splice(i,1);continue;
+    }
+    p.x=p.x+(p.tx-p.x)*p.speed;
+    p.y=p.y+(p.ty-p.y)*p.speed;
+    p.trail.unshift({x:p.x,y:p.y});
+    if(p.trail.length>4)p.trail.pop();
+  }
+  // Ambient particles on edges
+  if(!attackActive&&rng()<0.02){
+    var e=edges[Math.floor(rng()*edges.length)];
+    var fn=nodes[e.from],tn=nodes[e.to];
+    if(fn&&tn)spawnParticle(fn,tn,e.critical?'#ff4488':'#00e5ff',0.005+rng()*0.005);
+  }
+}
+
+function drawGrid(){
+  ctx.strokeStyle='#0a0a1a';
+  ctx.lineWidth=0.5;
+  var g=40;
+  for(var x=0;x<W;x+=g){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(var y=0;y<H;y+=g){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+}
+
+function drawForceDirected(){
+  // Physics simulation
+  for(var i=0;i<nodes.length;i++){
+    var n=nodes[i];
+    var fx=0,fy=0;
+    for(var j=0;j<nodes.length;j++){
+      if(i===j)continue;
+      var dx=n.x-nodes[j].x,dy=n.y-nodes[j].y;
+      var d=Math.sqrt(dx*dx+dy*dy)||1;
+      fx+=dx/d*0.3;fy+=dy/d*0.3;
+    }
+    var tcx=nodes.length>0?cx:0,tcy=nodes.length>0?cy:0;
+    fx+=(tcx-n.x)*0.005;fy+=(tcy-n.y)*0.005;
+    n.vx=n.vx*0.9+fx*0.1;
+    n.vy=n.vy*0.9+fy*0.1;
+    n.x+=n.vx;n.y+=n.vy;
+  }
+
+  // Edges
+  for(var k=0;k<edges.length;k++){
+    var e=edges[k];
+    var fn=nodes[e.from],tn=nodes[e.to];
+    if(!fn||!tn)continue;
+    ctx.beginPath();ctx.moveTo(fn.x,fn.y);ctx.lineTo(tn.x,tn.y);
+    ctx.strokeStyle=e.critical?'rgba(255,68,136,0.3)':'rgba(100,100,200,0.15)';
+    ctx.lineWidth=e.critical?2:1;ctx.stroke();
+    if(e.critical){
+      ctx.strokeStyle='rgba(255,68,136,0.1)';ctx.lineWidth=6;ctx.stroke();
+    }
+  }
+
+  // Nodes
+  for(var i=0;i<nodes.length;i++){
+    var n=nodes[i];
+    n.pulse+=0.05;
+    var pr=1+Math.sin(n.pulse)*0.1;
+    ctx.beginPath();
+    ctx.arc(n.x,n.y,n.r*pr,0,Math.PI*2);
+    var col=NODE_COLORS[n.type]||'#00e5ff';
+    ctx.fillStyle=col+'33';ctx.fill();
+    ctx.strokeStyle=col;ctx.lineWidth=2;ctx.stroke();
+    ctx.shadowColor=col;ctx.shadowBlur=15;ctx.fill();ctx.shadowBlur=0;
+    ctx.fillStyle='#fff';ctx.font='10px Courier New';ctx.textAlign='center';
+    ctx.fillText(n.label,n.x,n.y+n.r+14);
+  }
+}
+
+function drawAttackChain(){
+  var stages=ATTACK_STAGES;
+  var stageW=W/stages.length;
+  for(var i=0;i<stages.length;i++){
+    var sx=i*stageW;
+    ctx.fillStyle=(attackActive&&attackTimer<6&&i<=attackTimer)?
+      (STAGE_COLORS[i]+'15'):(STAGE_COLORS[i]+'08');
+    ctx.fillRect(sx,0,stageW,H);
+    ctx.strokeStyle=STAGE_COLORS[i]+'33';ctx.lineWidth=1;
+    ctx.beginPath();ctx.moveTo(sx,0);ctx.lineTo(sx,H);ctx.stroke();
+    // Stage label
+    ctx.fillStyle=STAGE_COLORS[i];ctx.font='bold 14px Courier New';ctx.textAlign='center';
+    ctx.fillText((attackActive&&attackTimer>6?'✅ ':'⚡ ')+stages[i],sx+stageW/2,30);
+  }
+  // Particles
+  if(attackActive){
+    for(var j=0;j<3;j++){
+      var st=Math.floor(attackTimer)%stages.length;
+      if(st>=0&&st<stages.length){
+        var px=st*stageW+stageW/2+rng()*stageW-stageW/2;
+        var py=rng()*H;
+        ctx.beginPath();ctx.arc(px,py,3,0,Math.PI*2);
+        ctx.fillStyle=STAGE_COLORS[st];ctx.fill();
+        ctx.shadowColor=STAGE_COLORS[st];ctx.shadowBlur=20;ctx.fill();ctx.shadowBlur=0;
+        particles.push({x:px,y:py,tx:px+stageW*.8,ty:py,
+          progress:0,speed:0.01,color:STAGE_COLORS[st],size:3,trail:[]});
+      }
+    }
+  }
+  // Flow particles always
+  if(rng()<0.05){
+    var si=Math.floor(rng()*stages.length);
+    var px=si*stageW+10;var py=rng()*H;
+    particles.push({x:px,y:py,tx:px+stageW*.7,ty:py,
+      progress:0,speed:0.003,color:STAGE_COLORS[si],size:2,trail:[]});
+  }
+  // Draw particles
+  for(var i=particles.length-1;i>=0;i--){
+    var p=particles[i];
+    p.progress+=p.speed;
+    if(p.progress>=1){particles.splice(i,1);continue;}
+    p.x=p.x+(p.tx-p.x)*p.speed;
+    p.y=p.y+(p.ty-p.y)*p.speed;
+    for(var t=0;t<p.trail.length;t++){
+      var a=p.trail[t];
+      var alpha=(1-t/p.trail.length)*0.3;
+      ctx.beginPath();ctx.arc(a.x,a.y,1,0,Math.PI*2);
+      ctx.fillStyle=p.color+Math.floor(alpha*255).toString(16).padStart(2,'0');ctx.fill();
+    }
+  }
+}
+
+function drawRadar(){
+  var r=150;
+  scanAngle+=0.02;
+  // Concentric circles
+  for(var i=1;i<=4;i++){
+    ctx.beginPath();ctx.arc(cx,cy,r*i/4,0,Math.PI*2);
+    ctx.strokeStyle='#1a2a4a';ctx.lineWidth=1;ctx.stroke();
+  }
+  // Radar arms
+  for(var i=0;i<6;i++){
+    var a=Math.PI*2*i/6;
+    ctx.beginPath();ctx.moveTo(cx,cy);
+    ctx.lineTo(cx+Math.cos(a)*r,cy+Math.sin(a)*r);
+    ctx.strokeStyle='#1a2a4a';ctx.lineWidth=1;ctx.stroke();
+    ctx.fillStyle='#4466aa';ctx.font='9px Courier New';ctx.textAlign='center';
+    ctx.fillText(vulnNodes[i]?vulnNodes[i].label:'',
+      cx+Math.cos(a)*(r+15),cy+Math.sin(a)*(r+15));
+  }
+  // Sweep beam
+  ctx.beginPath();ctx.moveTo(cx,cy);
+  ctx.arc(cx,cy,r,scanAngle-0.5,scanAngle);ctx.closePath();
+  var grad=ctx.createRadialGradient(cx,cy,0,cx,cy,r);
+  grad.addColorStop(0,'rgba(0,229,255,0.2)');
+  grad.addColorStop(1,'rgba(0,229,255,0)');
+  ctx.fillStyle=grad;ctx.fill();
+  ctx.beginPath();ctx.moveTo(cx,cy);
+  ctx.lineTo(cx+Math.cos(scanAngle)*r,cy+Math.sin(scanAngle)*r);
+  ctx.strokeStyle='#00e5ff';ctx.lineWidth=2;ctx.stroke();
+  // Detection nodes
+  for(var j=0;j<vulnNodes.length;j++){
+    var vn=vulnNodes[j];
+    var vx=cx+Math.cos(vn.angle)*vn.dist;
+    var vy=cy+Math.sin(vn.angle)*vn.dist;
+    var distToBeam=Math.abs(((scanAngle%(Math.PI*2))-vn.angle+Math.PI*3)%(Math.PI*2)-Math.PI);
+    vn.detected=distToBeam<0.8;
+    var col=vn.threat>0.7?'#ff2244':vn.threat>0.5?'#ffaa44':'#4488ff';
+    var pulse=vn.detected?1+Math.sin(Date.now()/100)*0.3:1;
+    ctx.beginPath();ctx.arc(vx,vy,vn.threat*8*pulse,0,Math.PI*2);
+    ctx.fillStyle=col+'88';ctx.fill();
+    ctx.strokeStyle=col;ctx.lineWidth=2;ctx.stroke();
+    // Blast effect
+    if(vn.detected&&vn.blast<=0){
+      ctx.beginPath();ctx.arc(vx,vy,20*(vn.blast>0?vn.blast:1),0,Math.PI*2);
+      ctx.strokeStyle=col+'44';ctx.lineWidth=1;ctx.stroke();
+      vn.blast=vn.blast+0.05;if(vn.blast>1)vn.blast=0;
+    }
+    ctx.fillStyle=col;ctx.font='9px Courier New';ctx.textAlign='center';
+    ctx.fillText('⚠'+Math.floor(vn.threat*10),vx,vy-12);
+  }
+  // Center hub
+  ctx.beginPath();ctx.arc(cx,cy,12,0,Math.PI*2);
+  ctx.fillStyle='#00e5ff33';ctx.fill();
+  ctx.strokeStyle='#00e5ff';ctx.lineWidth=2;ctx.stroke();
+  ctx.shadowColor='#00e5ff';ctx.shadowBlur=20;ctx.fill();ctx.shadowBlur=0;
+  ctx.fillStyle='#00e5ff';ctx.font='bold 10px Courier New';ctx.textAlign='center';
+  ctx.fillText('AI AGENT',cx,cy+3);
+}
+
+function drawCompare(){
+  // Split line
+  ctx.strokeStyle='#2a2a4a';ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(cx,0);ctx.lineTo(cx,H);ctx.stroke();
+  // VS label
+  ctx.fillStyle='#ff4488';ctx.font='bold 24px Courier New';ctx.textAlign='center';
+  ctx.fillText('VS',cx,H/2-5);
+  // Before label
+  ctx.fillStyle='#ff4488';ctx.font='bold 12px Courier New';ctx.textAlign='right';
+  ctx.fillText('BEFORE',cx-10,35);
+  // After label
+  ctx.fillStyle='#44ff88';ctx.font='bold 12px Courier New';ctx.textAlign='left';
+  ctx.fillText('AFTER PATCHED',cx+10,35);
+  // Compare nodes
+  var patchedCount=0;
+  for(var i=0;i<compareNodes.length;i++){
+    var cn=compareNodes[i];
+    cn.pulse+=0.05;
+    var pr=1+Math.sin(cn.pulse)*0.15;
+    // Before: left side
+    ctx.beginPath();ctx.arc(cn.x1,cn.y1,12*pr,0,Math.PI*2);
+    ctx.fillStyle='#ff448822';ctx.fill();
+    ctx.strokeStyle='#ff4488';ctx.lineWidth=2;ctx.stroke();
+    ctx.fillStyle='#ff4488';ctx.font='12px Courier New';ctx.textAlign='right';
+    ctx.fillText('✕',cn.x1-18,cn.y1+4);
+    // After: right side
+    ctx.beginPath();ctx.arc(cn.x2,cn.y2,12*pr,0,Math.PI*2);
+    if(cn.patched){
+      ctx.fillStyle='#44ff8822';ctx.fill();
+      ctx.strokeStyle='#44ff88';ctx.lineWidth=2;ctx.stroke();
+      ctx.fillStyle='#44ff88';ctx.fillText('✓',cn.x2+18,cn.y2+4);
+      patchedCount++;
+    }else{
+      ctx.fillStyle='#ff448822';ctx.fill();
+      ctx.strokeStyle='#ff4488';ctx.lineWidth=2;ctx.stroke();
+      ctx.fillStyle='#ff4488';ctx.fillText('✕',cn.x2+18,cn.y2+4);
+    }
+    // Label
+    ctx.fillStyle='#8899bb';ctx.font='10px Courier New';ctx.textAlign='center';
+    ctx.fillText(cn.label,(cn.x1+cn.x2)/2,cn.y1+25);
+  }
+  // Stats
+  var statsY=60;
+  ctx.fillStyle='#aaa';ctx.font='10px Courier New';ctx.textAlign='left';
+  ctx.fillText('Vectors patched: '+patchedCount+'/'+compareNodes.length,cx-180,statsY);
+  ctx.fillText('Still exposed: '+compareNodes.length-patchedCount,cx-180,statsY+16);
+  var sev=compareNodes.length-patchedCount>3?'HIGH':compareNodes.length-patchedCount>1?'MEDIUM':'LOW';
+  ctx.fillText('Severity: '+sev,cx-180,statsY+32);
+  // Connecting lines
+  for(var i=0;i<compareNodes.length;i++){
+    ctx.beginPath();ctx.moveTo(compareNodes[i].x1,compareNodes[i].y1);
+    ctx.lineTo(compareNodes[i].x2,compareNodes[i].y2);
+    ctx.strokeStyle='#1a2a4a';ctx.lineWidth=1;ctx.setLineDash([3,3]);ctx.stroke();
+    ctx.setLineDash([]);
+  }
+}
+
+function updateHUD(){
+  var vulnCount=attackActive?Math.min(Math.floor(attackTimer),6):0;
+  document.getElementById('hv').textContent=vulnCount;
+  var severity=attackActive?'HIGH':'LOW';
+  document.getElementById('hs').textContent=severity;
+  document.getElementById('hs').style.color=attackActive?'#ff4488':'#44ff88';
+}
+
+function drawParticles(){
+  for(var i=particles.length-1;i>=0;i--){
+    var p=particles[i];
+    if(p.progress>=1){particles.splice(i,1);continue;}
+    p.x=p.x+(p.tx-p.x)*p.speed;
+    p.y=p.y+(p.ty-p.y)*p.speed;
+    p.trail.unshift({x:p.x,y:p.y});
+    if(p.trail.length>4)p.trail.pop();
+    // Trail
+    for(var t=0;t<p.trail.length;t++){
+      var a=p.trail[t];
+      var alpha=(1-t/p.trail.length)*0.4;
+      ctx.beginPath();ctx.arc(a.x,a.y,p.size*(1-t/p.trail.length),0,Math.PI*2);
+      ctx.fillStyle=p.color+Math.floor(alpha*255).toString(16).padStart(2,'0');
+      ctx.fill();
+    }
+    // Head
+    ctx.beginPath();ctx.arc(p.x,p.y,p.size,0,Math.PI*2);
+    ctx.fillStyle=p.color;ctx.fill();
+    ctx.shadowColor=p.color;ctx.shadowBlur=10;ctx.fill();ctx.shadowBlur=0;
+  }
+}
+
+function updateAttack(){
+  if(!attackActive)return;
+  attackTimer++;
+  if(attackTimer===1)addLog('AI Agent begins inference...','warn');
+  if(attackTimer===2)addLog('Sandbox detect — exploring environment','warn');
+  if(attackTimer===3){addLog('Vuln scan found exploitable endpoint','crit');
+    document.getElementById('hv').textContent='2';
+  }
+  if(attackTimer===4){addLog('Exploit — sandbox escape successful!','crit');
+    document.getElementById('hv').textContent='3';
+  }
+  if(attackTimer===5){addLog('HF API Gateway accessed via exploit','crit');
+    document.getElementById('hv').textContent='4';
+  }
+  if(attackTimer===6){addLog('Internal recon — reading models & cache','crit');
+    document.getElementById('hv').textContent='5';
+  }
+  if(attackTimer===7){addLog('Patching 5 vulnerabilities...','ok');}
+  if(attackTimer>=15){
+    attackActive=false;attackTimer=0;
+    document.getElementById('ha').textContent='IDLE';
+    document.getElementById('hv').textContent='5 patched';
+    document.getElementById('hs').textContent='MEDIUM';
+    document.getElementById('hs').style.color='#ffaa44';
+    addLog('Attack complete — 5/6 vectors patched','ok');
+  }
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle='#0a0a12';ctx.fillRect(0,0,W,H);
+  drawGrid();
+  updateAttack();
+  updateParticles();
+  drawParticles();
+  if(MODE===0)drawForceDirected();
+  else if(MODE===1)drawAttackChain();
+  else if(MODE===2)drawRadar();
+  else if(MODE===3)drawCompare();
+  updateHUD();
+  requestAnimationFrame(draw);
+}
+
+// Init log
+addLog('Rogue AI Attack Visualizer loaded','ok');
+addLog('Mode: NETWORK | Press 1-4 or swipe to switch','');
+draw();
+}();
+</script></body></html>
